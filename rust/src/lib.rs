@@ -5,19 +5,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use reqwest::{header::CONTENT_TYPE, Client as HttpClient, Method, StatusCode, Url};
+use reqwest::{
+    header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE},
+    Client as HttpClient, Method, StatusCode, Url,
+};
 use tokio::sync::mpsc;
 
 pub mod evm;
 pub mod svm;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub max_num_retries: usize,
     pub retry_backoff_ms: u64,
     pub retry_base_ms: u64,
     pub retry_ceiling_ms: u64,
     pub http_req_timeout_millis: u64,
+    /// Optional bearer token; sent as `Authorization: Bearer <token>` on
+    /// every request. None (the default) sends no Authorization header.
+    pub bearer_token: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -28,6 +34,7 @@ impl Default for ClientConfig {
             retry_base_ms: 250,
             retry_ceiling_ms: 2000,
             http_req_timeout_millis: 40_000,
+            bearer_token: None,
         }
     }
 }
@@ -62,11 +69,21 @@ static APP_USER_AGENT: &str = concat!("sqd-portal-client-rust/", env!("CARGO_PKG
 
 impl Client {
     pub fn new(url: Url, config: ClientConfig) -> Self {
+        let mut default_headers = HeaderMap::new();
+        if let Some(token) = config.bearer_token.as_deref() {
+            // Mark the header sensitive so reqwest does not log its value.
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .expect("bearer token contains invalid HTTP header characters");
+            value.set_sensitive(true);
+            default_headers.insert(AUTHORIZATION, value);
+        }
+
         let http_client = HttpClient::builder()
             .user_agent(APP_USER_AGENT)
             .http1_only()
             .gzip(true)
             .timeout(Duration::from_millis(config.http_req_timeout_millis))
+            .default_headers(default_headers)
             .build()
             .unwrap();
 
