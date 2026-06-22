@@ -871,14 +871,21 @@ fn get_tape_string(obj: &simd_json::tape::Object<'_, '_>, name: &str) -> Result<
 fn get_tape_u256(obj: &simd_json::tape::Object<'_, '_>, name: &str) -> Result<Option<i256>> {
     let hex = get_tape_hex(obj, name).context("get_tape_hex")?;
 
-    hex.map(|v| u256_from_be_slice(&v).with_context(|| format!("parse i256 from {}", name)))
+    hex.map(|v| u256_from_be_slice(&v).with_context(|| format!("parse u256 from {}", name)))
         .transpose()
 }
 
 fn u256_from_be_slice(data: &[u8]) -> Result<i256> {
+    // These fields are unsigned 256-bit values (tx/trace `value`, `gas`,
+    // `balance`, header `gasLimit`, ...). Some chains (e.g. Arbitrum traces)
+    // carry values that exceed `i256::MAX` (2^255 - 1). The arrow `i256`
+    // column is a raw 256-bit two's-complement container, so we reinterpret
+    // the unsigned big-endian bytes directly and preserve the exact bit
+    // pattern. Routing through a signed `I256::try_from` conversion would
+    // reject these as out-of-range and abort ingestion. The consumer reads
+    // the bytes back out and reinterprets them as `U256`, recovering the
+    // original unsigned value.
     let num = ruint::aliases::U256::try_from_be_slice(data).context("parse ruint u256")?;
-    let num = alloy_primitives::I256::try_from(num)
-        .with_context(|| format!("u256 to i256. val was {}", num))?;
 
     let val = i256::from_be_bytes(num.to_be_bytes::<32>());
 
@@ -927,4 +934,56 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     faster_hex::hex_decode(hex.as_bytes(), &mut dst)?;
 
     Ok(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test for the Arbitrum SQD trace `value` i256 overflow.
+    ///
+    /// SQD trace data on Arbitrum (chain_id 42161) carries u256 `value` fields
+    /// that exceed `i256::MAX` (2^255 - 1). The old `u256_from_be_slice`
+    /// routed the parsed `ruint` U256 through `alloy_primitives::I256::try_from`,
+    /// which range-checks against the *signed* maximum and therefore errored
+    /// out on these values, aborting the whole ingest loop with
+    /// "u256 to i256. val was <num> ... output of range integer conversion attempted".
+    ///
+    /// The arrow `i256` storage column is a raw 256-bit two's-complement
+    /// container, so the correct behaviour is to preserve the exact bit
+    /// pattern of the unsigned value, not to reject it.
+    #[test]
+    fn u256_from_be_slice_accepts_values_above_i256_max() {
+        // Real overflow values observed in production Arbitrum trace data.
+        let overflow_values = [
+            "115792089237316195423570985008687907853269984665640564039457480151901614860786",
+            "115792089237316195423570985008687907853269984665640564039457583007913126289936",
+            "58146472311989939138782721438861978496004784244686696000532861519311149203456",
+        ];
+
+        for s in overflow_values {
+            let u = ruint::aliases::U256::from_str_radix(s, 10).unwrap();
+            let be = u.to_be_bytes::<32>();
+
+            let parsed = u256_from_be_slice(&be)
+                .unwrap_or_else(|e| panic!("u256_from_be_slice failed for {s}: {e:#}"));
+
+            // The raw 256-bit pattern must round-trip exactly: reading the
+            // arrow i256 back out as big-endian bytes and reinterpreting as
+            // U256 must reproduce the original unsigned value. This is exactly
+            // how the hypersync reader recovers the u256 from the column.
+            let round_tripped = ruint::aliases::U256::from_be_bytes(parsed.to_be_bytes());
+            assert_eq!(round_tripped, u, "round-trip mismatch for {s}");
+        }
+    }
+
+    /// A value that fits in i256 must still round-trip correctly.
+    #[test]
+    fn u256_from_be_slice_preserves_small_values() {
+        let u = ruint::aliases::U256::from(1_000_000u64);
+        let be = u.to_be_bytes::<32>();
+        let parsed = u256_from_be_slice(&be).unwrap();
+        let round_tripped = ruint::aliases::U256::from_be_bytes(parsed.to_be_bytes());
+        assert_eq!(round_tripped, u);
+    }
 }
