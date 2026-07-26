@@ -462,11 +462,21 @@ impl ArrowResponseParser {
                 let input = get_tape_hex(&action, "input")?;
                 let sighash = get_tape_hex(&action, "sighash")?;
                 let call_type = get_tape_string(&action, "type")?;
-                let init = get_tape_hex(&trace, "init")?;
-                let refund_address = get_tape_hex(&trace, "refundAddress")?;
-                let balance = get_tape_u256(&trace, "balance")?;
-                let reward_author = get_tape_hex(&trace, "rewardAuthor")?;
-                let reward_type = get_tape_string(&trace, "type")?;
+                // Per-type action fields live INSIDE the `action` object, same
+                // as the parity trace format the portal mirrors:
+                //   create:  {"action": {"init": ..., ...}}
+                //   suicide: {"action": {"address": ..., "refundAddress": ...,
+                //             "balance": ...}}
+                //   reward:  {"action": {"author": ..., "rewardType": ...}}
+                // These were previously read from the trace top level (and
+                // action.address not read at all), which silently nulled them
+                // on every ingested trace.
+                let init = get_tape_hex(&action, "init")?;
+                let action_address = get_tape_hex(&action, "address")?;
+                let refund_address = get_tape_hex(&action, "refundAddress")?;
+                let balance = get_tape_u256(&action, "balance")?;
+                let reward_author = get_tape_hex(&action, "author")?;
+                let reward_type = get_tape_string(&action, "rewardType")?;
 
                 self.traces.from.append_option(from);
                 self.traces.to.append_option(to);
@@ -478,7 +488,7 @@ impl ArrowResponseParser {
                 self.traces.author.append_option(reward_author);
                 self.traces.reward_type.append_option(reward_type);
                 self.traces.sighash.append_option(sighash);
-                self.traces.action_address.append_null();
+                self.traces.action_address.append_option(action_address);
                 self.traces.balance.append_option(balance);
                 self.traces.refund_address.append_option(refund_address);
             } else {
@@ -927,4 +937,108 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     faster_hex::hex_decode(hex.as_bytes(), &mut dst)?;
 
     Ok(dst)
+}
+
+#[cfg(test)]
+mod trace_action_field_tests {
+    use super::*;
+    use arrow::array::{Array, BinaryArray, Decimal256Array, StringArray};
+
+    // JSON shape captured from the live portal
+    // (POST portal.sqd.dev/datasets/arbitrum-one/stream, block 348100066):
+    // per-type action fields (suicide address/refundAddress/balance, create
+    // init) are nested inside the `action` object, parity-style. This test
+    // pins that shape so they can never silently regress to null again.
+    const PORTAL_LINE: &str = r#"{
+        "header": {"number": 348100066},
+        "traces": [
+            {"transactionIndex": 4, "traceAddress": [0], "type": "create", "subtraces": 0,
+             "action": {"from": "0xb81d63f8189fb5346a79c9fb2c2a8b242ff9372c",
+                        "value": "0x0", "gas": "0x7b9ea", "init": "0x60e034"}},
+            {"transactionIndex": 4, "traceAddress": [1, 3], "type": "suicide", "subtraces": 0,
+             "action": {"address": "0x40cc2c9394bd56a7bc0126e5c21926ed4fb6777c",
+                        "refundAddress": "0xb81d63f8189fb5346a79c9fb2c2a8b242ff9372c",
+                        "balance": "0x2386f26fc10000"}},
+            {"transactionIndex": 5, "traceAddress": [], "type": "call", "subtraces": 0,
+             "action": {"from": "0xa0141d575dbc63a7cf7af303054279a91d10cc83",
+                        "to": "0xbfc1feca8b09a5c5d3effe7429ebe24b9c09ef58",
+                        "value": "0x0", "gas": "0x1", "input": "0x", "type": "call"}}
+        ]
+    }"#;
+
+    fn addr(hex: &str) -> Vec<u8> {
+        let mut out = vec![0u8; 20];
+        faster_hex::hex_decode(hex.as_bytes(), &mut out).unwrap();
+        out
+    }
+
+    fn bin_col<'a>(batch: &'a RecordBatch, name: &str) -> &'a BinaryArray {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap()
+    }
+
+    #[test]
+    fn per_type_action_fields_are_parsed() {
+        let mut parser = ArrowResponseParser::default();
+        let mut bytes = PORTAL_LINE.as_bytes().to_vec();
+        let tape = simd_json::to_tape(&mut bytes).unwrap();
+        parser.parse_tape(&tape).unwrap();
+        let traces = parser.finish().traces;
+        assert_eq!(traces.num_rows(), 3);
+
+        let types = traces
+            .column_by_name("type")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(types.value(0), "create");
+        assert_eq!(types.value(1), "suicide");
+        assert_eq!(types.value(2), "call");
+
+        // create: init comes from action.init
+        let init = bin_col(&traces, "init");
+        assert_eq!(init.value(0), &[0x60u8, 0xe0, 0x34][..]);
+
+        // suicide: destroyed contract, beneficiary, and swept balance all set
+        let action_address = bin_col(&traces, "action_address");
+        let refund_address = bin_col(&traces, "refund_address");
+        assert_eq!(
+            action_address.value(1),
+            addr("40cc2c9394bd56a7bc0126e5c21926ed4fb6777c").as_slice()
+        );
+        assert_eq!(
+            refund_address.value(1),
+            addr("b81d63f8189fb5346a79c9fb2c2a8b242ff9372c").as_slice()
+        );
+        let balance = traces
+            .column_by_name("balance")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .unwrap();
+        assert_eq!(balance.value(1), i256::from_i128(0x2386f26fc10000));
+        // suicide rows keep from/to null (parity format puts the transfer in
+        // the action fields asserted above)
+        let from = bin_col(&traces, "from");
+        let to = bin_col(&traces, "to");
+        assert!(from.is_null(1));
+        assert!(to.is_null(1));
+
+        // call rows are unaffected by the fix
+        assert_eq!(
+            from.value(2),
+            addr("a0141d575dbc63a7cf7af303054279a91d10cc83").as_slice()
+        );
+        assert_eq!(
+            to.value(2),
+            addr("bfc1feca8b09a5c5d3effe7429ebe24b9c09ef58").as_slice()
+        );
+        assert!(action_address.is_null(2));
+        assert!(refund_address.is_null(2));
+    }
 }
